@@ -1,0 +1,92 @@
+# Signs in to Google Cloud over OIDC (no stored keys) and deploys a folder to Cloud Run.
+# Google builds the image: from the Dockerfile if there is one, else with buildpacks.
+# How to call it, and the one-time setup: README, "Google Cloud".
+name: gcp
+
+on:
+  workflow_call:
+    inputs:
+      identity-provider:
+        description: Workload identity provider, projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<name>
+        type: string
+        required: true
+      service-account:
+        description: Email of the service account that deploys
+        type: string
+        required: true
+      project:
+        description: Google Cloud project id
+        type: string
+        required: true
+      region:
+        description: Cloud Run region
+        type: string
+        required: true
+      service:
+        description: Cloud Run service name, made on the first deploy
+        type: string
+        required: true
+      flags:
+        description: More flags for gcloud run deploy, without spaces inside a value
+        type: string
+        default: ''
+      path:
+        description: Folder to deploy
+        type: string
+        default: .
+      config-file:
+        description: File to write from the CONFIG secret first, relative to path (for example .env, for --env-vars-file)
+        type: string
+        default: ''
+    secrets:
+      CONFIG:
+        required: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production # the identity provider trusts this environment only
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: gcp-${{ inputs.project }}-${{ inputs.service }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.path }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Write the config file
+        if: inputs.config-file != ''
+        env:
+          CONFIG: ${{ secrets.CONFIG }}
+          FILE: ${{ inputs.config-file }}
+        run: |
+          [ -n "$CONFIG" ] || { echo "::error::config-file is set but the CONFIG secret is empty"; exit 1; }
+          mkdir -p "$(dirname "$FILE")"
+          printf '%s\n' "$CONFIG" > "$FILE"
+
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ inputs.identity-provider }}
+          service_account: ${{ inputs.service-account }}
+      - uses: google-github-actions/setup-gcloud@v3
+
+      - name: Deploy
+        env:
+          SERVICE: ${{ inputs.service }}
+          PROJECT: ${{ inputs.project }}
+          REGION: ${{ inputs.region }}
+          FLAGS: ${{ inputs.flags }}
+        run: |
+          # Only tracked files are sent: the sign-in file and the config file lie in this folder too, and a
+          # `COPY . .` would put them into the image.
+          src=$(mktemp -d)
+          git archive HEAD | tar -xf - -C "$src"
+          # ponytail: FLAGS is split on spaces; a value with spaces belongs in --env-vars-file.
+          # shellcheck disable=SC2086
+          gcloud run deploy "$SERVICE" --source "$src" --project "$PROJECT" --region "$REGION" --quiet $FLAGS

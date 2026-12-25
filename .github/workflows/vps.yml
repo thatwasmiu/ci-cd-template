@@ -1,0 +1,98 @@
+# Builds the images in compose.yml, pushes them to ghcr.io and runs `docker compose up` on your server over SSH.
+# How to call it, and the one-time setup: README, "VPS".
+name: vps
+
+on:
+  workflow_call:
+    inputs:
+      path:
+        description: Folder with compose.yml
+        type: string
+        default: .
+      user:
+        description: SSH user, allowed to run docker
+        type: string
+        default: root
+      dir:
+        description: Folder on the server, absolute or from the SSH user's home. Empty uses the repository name
+        type: string
+        default: ''
+    secrets:
+      VPS_HOST:
+        required: true
+      VPS_SSH_KEY:
+        required: true
+      VPS_KNOWN_HOSTS:
+        required: true
+      CONFIG: # the whole .env
+        required: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: vps-${{ inputs.path }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.path }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # First, so that a wrong key or host shows at once and not after the build.
+      - name: Connect to the server
+        env:
+          HOST: ${{ secrets.VPS_HOST }}
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          SSH_USER: ${{ inputs.user }}
+        run: |
+          : "${HOST:?the VPS_HOST secret is empty}"
+          : "${SSH_KEY:?the VPS_SSH_KEY secret is empty}"
+          : "${KNOWN_HOSTS:?the VPS_KNOWN_HOSTS secret is empty}"
+          umask 077
+          mkdir -p ~/.ssh
+          # tr: ssh refuses a key with Windows line ends.
+          tr -d '\r' <<< "$SSH_KEY" > ~/.ssh/id_deploy
+          tr -d '\r' <<< "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf '%s\n' 'Host vps' "  HostName $HOST" "  User $SSH_USER" '  IdentityFile ~/.ssh/id_deploy' \
+            '  IdentitiesOnly yes' '  BatchMode yes' > ~/.ssh/config
+          ssh vps docker compose version
+
+      # The secrets stay in RUNNER_TEMP, outside the build folder, so that `COPY . .` cannot put them into an image.
+      - name: Build and push
+        env:
+          CONFIG: ${{ secrets.CONFIG }}
+          TOKEN: ${{ github.token }}
+          COMPOSE_ENV_FILES: .env,${{ runner.temp }}/app.env
+        run: |
+          tr -d '\r' <<< "$CONFIG" > "$RUNNER_TEMP/app.env"
+          touch .env # compose.yml may name it in env_file
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          docker compose build --push
+          # The server's Docker pulls with this job's sign-in, so no registry password is ever kept there.
+          DOCKER_HOST=ssh://vps docker compose pull --quiet
+
+      - name: Deploy
+        env:
+          CONFIG: ${{ secrets.CONFIG }}
+          DIR: ${{ inputs.dir }}
+        run: |
+          DIR=${DIR:-${GITHUB_REPOSITORY#*/}}
+          # Runs a command in the app's folder on the server.
+          # shellcheck disable=SC2029
+          server() { ssh vps "mkdir -p '$DIR' && cd '$DIR' && $1"; }
+          # All tracked files in path go along, so the files that compose.yml mounts are there too.
+          git archive HEAD | server 'tar -xf -'
+          if [ -n "$CONFIG" ]; then
+            server 'umask 077 && cat > .env.new && mv .env.new .env' < "$RUNNER_TEMP/app.env"
+          fi
+          # --wait fails the run when a container stops or stays unhealthy. No app logs here: they may be public.
+          server 'docker compose up -d --no-build --remove-orphans --wait --wait-timeout 180 || { docker compose ps -a; exit 1; }'
+          server 'docker image prune -f' # only the untagged images that earlier deploys left
