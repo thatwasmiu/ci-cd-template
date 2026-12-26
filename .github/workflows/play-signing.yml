@@ -1,0 +1,113 @@
+# Adds the key that Google Play signs an app with to Firebase, which "Sign in with Google" needs on Android.
+# How to call it, and the one-time setup: README, "Google sign-in on Android".
+name: play-signing
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        description: Application id, for example com.example.app
+        type: string
+        required: true
+      firebase-project:
+        description: Firebase project id
+        type: string
+        required: true
+      track:
+        description: Play track that has a release of the app (internal, alpha, beta, production)
+        type: string
+        default: internal
+      dry-run:
+        description: Only show what is missing in Firebase
+        type: boolean
+        default: false
+    secrets:
+      PLAY_SERVICE_ACCOUNT_JSON:
+        required: true
+
+jobs:
+  add:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    permissions: {}
+    concurrency:
+      group: play-signing-${{ inputs.package }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Add the signing key to Firebase
+        env:
+          ACCOUNT: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          PACKAGE: ${{ inputs.package }}
+          PROJECT: ${{ inputs.firebase-project }}
+          TRACK: ${{ inputs.track }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          : "${ACCOUNT:?the PLAY_SERVICE_ACCOUNT_JSON secret is empty}"
+          : "${PACKAGE:?package is empty}"
+          : "${PROJECT:?firebase-project is empty}"
+          play=https://androidpublisher.googleapis.com/androidpublisher/v3/applications/$PACKAGE
+          firebase=https://firebase.googleapis.com/v1beta1
+
+          # Everything lands here, the downloaded APK too, and goes away at the end.
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export CLOUDSDK_CONFIG=$tmp/gcloud
+          gcloud auth activate-service-account --quiet --key-file=- <<< "$ACCOUNT" 2> "$tmp/log" || {
+            echo "::error::Google did not accept PLAY_SERVICE_ACCOUNT_JSON: $(head -1 "$tmp/log")"; exit 1; }
+          token=$(gcloud auth print-access-token \
+            --scopes=https://www.googleapis.com/auth/androidpublisher,https://www.googleapis.com/auth/firebase)
+          echo "::add-mask::$token"
+
+          # get FILE WHAT URL [curl options]: saves the answer in FILE, or stops with what Google said.
+          get() {
+            curl -sSL --retry 3 --fail-with-body -H "Authorization: Bearer $token" -o "$tmp/$1" "${@:3}" && return
+            echo "::error::$2: $(jq -r '.error.message // "no answer"' "$tmp/$1" 2>/dev/null | tr '\n' ' ')"
+            exit 1
+          }
+
+          # Any build will do: Play signs them all with the same key.
+          get releases "Play did not list the $TRACK releases" "$play/tracks/$TRACK/releases"
+          code=$(jq -r '[.releases[]?.activeArtifacts[]?.versionCode] | max // empty' "$tmp/releases")
+          [ -n "$code" ] || { echo "::error::$PACKAGE has no release on the $TRACK track yet"; exit 1; }
+          get apks "Play did not list the APKs of build $code" "$play/generatedApks/$code"
+          # One line per signing key (more than one after a key change): its SHA-256 and an APK signed with it, a small
+          # split if there is one.
+          jq -r '.generatedApks[]? | [
+              (.certificateSha256Hash | gsub(":"; "") | ascii_downcase),
+              ([(.generatedSplitApks // [] | sort_by((.splitId // "") == "")[]), .generatedUniversalApk // empty,
+                .generatedStandaloneApks[]?][0].downloadId // empty)
+            ] | select(length == 2) | @tsv' "$tmp/apks" > "$tmp/keys"
+          [ -s "$tmp/keys" ] || { echo "::error::Play has no signed APKs for build $code yet; try again in a few minutes"; exit 1; }
+
+          get apps "Firebase did not list the apps of the project" "$firebase/projects/$PROJECT/androidApps?pageSize=100"
+          app=$(jq -r --arg package "$PACKAGE" '.apps[]? | select(.packageName == $package) | .appId' "$tmp/apps")
+          [ -n "$app" ] || { echo "::error::The Firebase project has no Android app $PACKAGE"; exit 1; }
+          get known "Firebase did not list the keys it has" "$firebase/projects/$PROJECT/androidApps/$app/sha"
+
+          # Play gives no SHA-1, so it is read from an APK, next to the SHA-256 that Play did give.
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          while IFS=$'\t' read -r sha256 download; do
+            get app.apk "Play did not send an APK" "$play/generatedApks/$code/downloads/$download:download?alt=media"
+            # Splits name no minimum Android version; from 24 on, Android reads the signature that Play makes.
+            "$apksigner" verify --min-sdk-version 24 --print-certs "$tmp/app.apk" > "$tmp/certs"
+            sha1=$(awk -v want="$sha256" '/certificate SHA-256 digest:/ { hit = $NF == want }
+              /certificate SHA-1 digest:/ && hit { print $NF; exit }' "$tmp/certs")
+            [ -n "$sha1" ] || { echo "::error::The APK from Play is not signed with the key that Play named"; exit 1; }
+            shown=$(sed 's/../&:/g; s/:$//' <<< "${sha1^^}")
+
+            if jq -e --arg sha "$sha1" 'any(.certificates[]?; .shaHash | gsub(":"; "") | ascii_downcase == $sha)' \
+              "$tmp/known" > /dev/null; then
+              result="Already in Firebase"
+            elif [ "$DRY_RUN" = true ]; then
+              result="Missing in Firebase (dry run, nothing added)"
+            else
+              get added "Firebase did not take the key $shown" "$firebase/projects/$PROJECT/androidApps/$app/sha" \
+                --json "{\"shaHash\": \"$sha1\", \"certType\": \"SHA_1\"}"
+              result="Added to Firebase"
+            fi
+            echo "$result: $PACKAGE, SHA-1 $shown" | tee -a "$GITHUB_STEP_SUMMARY"
+          done < "$tmp/keys"

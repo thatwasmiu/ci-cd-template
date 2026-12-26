@@ -8,6 +8,7 @@ Shared deploy workflows. A project calls one with a few lines, and a fix made he
 | [`gcp.yml`](.github/workflows/gcp.yml) | Signs in to Google Cloud without stored keys and deploys a folder to Cloud Run |
 | [`vps.yml`](.github/workflows/vps.yml) | Builds your images, pushes them to ghcr.io and runs `docker compose up` on your server |
 | [`play.yml`](.github/workflows/play.yml) | Tests a Flutter app, signs the app bundle and sends it to Google Play |
+| [`play-signing.yml`](.github/workflows/play-signing.yml) | Adds the key that Google Play signs your app with to Firebase, for "Sign in with Google" |
 | [`cloudflare.yml`](.github/workflows/cloudflare.yml) | Deploys a Cloudflare Worker with `wrangler` |
 
 **This repository should be public.** It holds no secrets, and public projects cannot call a private one. If it stays
@@ -297,6 +298,58 @@ themselves. Flavors and defines go in `args:`, for example `--flavor prod --dart
 
 Until Google has reviewed a new app, it takes draft releases only. The workflow then sends a draft, and you roll it out
 in the Play Console.
+
+## Google sign-in on Android
+
+"Sign in with Google" answers only apps signed with a key that Firebase knows, and Google Play signs your app with a key
+of its own. This reads that key's SHA-1 from Play and adds it to Firebase if it is missing. The key stays the same, so
+one run per app is enough; running it again changes nothing.
+
+```yaml
+name: Play signing key
+on:
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Only show what is missing
+        type: boolean
+        default: false
+jobs:
+  add:
+    uses: thatwasmiu/ci-cd-template/.github/workflows/play-signing.yml@v1
+    with:
+      package: com.example.app
+      firebase-project: ${{ vars.FIREBASE_PROJECT_ID }}
+      dry-run: ${{ inputs.dry-run }}
+    secrets:
+      PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+```
+
+The app needs a release on the internal track (`track:` changes that) and must be in the Firebase project already.
+
+1. Set up **Google Play** above. This uses the same service account.
+
+2. Let that account add keys in your Firebase project, and nothing else there. Run this once in
+   [Cloud Shell](https://shell.cloud.google.com), with your values in the first two lines. The account's email is
+   `client_email` in its JSON file, or under **Users and permissions** in the Play Console.
+
+   ```bash
+   PROJECT=my-firebase-project
+   SA=github-play@my-play-project.iam.gserviceaccount.com
+
+   # Google counts the calls against the account's own project, so the API must be on there.
+   HOME_PROJECT=${SA#*@}
+   gcloud services enable firebase.googleapis.com --project "${HOME_PROJECT%%.*}"
+   gcloud iam roles create playSigningKey --project "$PROJECT" --title "Play signing key" \
+     --permissions firebase.clients.get,firebase.clients.list,firebase.clients.update,clientauthconfig.clients.create
+   gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:$SA" \
+     --role="projects/$PROJECT/roles/playSigningKey" --condition=None
+   ```
+
+3. Add the Firebase project id as the repository **variable** `FIREBASE_PROJECT_ID` (it is not secret).
+
+If Terraform makes the Firebase app, its next apply takes the key out again, unless its `google_firebase_android_app` has
+`lifecycle { ignore_changes = [sha1_hashes] }`.
 
 ## Cloudflare Workers
 
