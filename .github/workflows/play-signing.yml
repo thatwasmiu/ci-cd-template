@@ -1,4 +1,5 @@
-# Adds the key that Google Play signs an app with to Firebase, which "Sign in with Google" needs on Android.
+# Adds the key that Google Play signs an app with to Firebase, which "Sign in with Google" needs on Android, and fails
+# if the Android OAuth client that belongs to the key is missing: Google has no stable API that makes one.
 # How to call it, and the one-time setup: README, "Google sign-in on Android".
 name: play-signing
 
@@ -69,6 +70,14 @@ jobs:
             exit 1
           }
 
+          # has_client SHA1: whether the app has an Android OAuth client for this key. Its google-services.json lists them.
+          has_client() {
+            get config "Firebase did not send the app's config" "$firebase/projects/$PROJECT/androidApps/$app/config"
+            jq -e --arg package "$PACKAGE" --arg sha "$1" '.configFileContents | @base64d | fromjson
+              | any(.client[]?.oauth_client[]?.android_info | select(.package_name? == $package);
+                  .certificate_hash // "" | gsub(":"; "") | ascii_downcase == $sha)' "$tmp/config" > /dev/null
+          }
+
           # Any build will do: Play signs them all with the same key.
           get releases "Play did not list the $TRACK releases" "$play/tracks/$TRACK/releases"
           code=$(jq -r '[.releases[]?.activeArtifacts[]?.versionCode] | max // empty' "$tmp/releases")
@@ -110,4 +119,34 @@ jobs:
               result="Added to Firebase"
             fi
             echo "$result: $PACKAGE, SHA-1 $shown" | tee -a "$GITHUB_STEP_SUMMARY"
+
+            # The key alone is not enough. Adding it in the Firebase console makes the client too; adding it over the API
+            # often does not. A client that Google does make can take a moment to show up.
+            tries=1
+            if [ "$result" = "Added to Firebase" ]; then tries=6; fi
+            until has_client "$sha1"; do
+              tries=$((tries - 1))
+              if [ "$tries" = 0 ]; then break; fi
+              sleep 10
+            done
+            if [ "$tries" != 0 ]; then
+              echo "Android OAuth client: there" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              missing=true
+              tee -a "$GITHUB_STEP_SUMMARY" << EOF
+
+          **Android OAuth client: missing. Google sign-in does not work in this app yet.** Make it by hand:
+
+          1. Open https://console.cloud.google.com/apis/credentials?project=$PROJECT
+          2. **Create credentials → OAuth client ID → Android**
+          3. Package name \`$PACKAGE\`, SHA-1 \`$shown\`
+          4. After a few minutes, run this again to check.
+          EOF
+            fi
           done < "$tmp/keys"
+
+          if [ "${missing:-}" = true ]; then
+            if [ "$DRY_RUN" = true ]; then level=warning; else level=error; fi
+            echo "::$level::$PACKAGE has no Android OAuth client for its Play key, so Google sign-in does not work yet. The run's summary has the steps."
+            [ "$DRY_RUN" = true ]
+          fi

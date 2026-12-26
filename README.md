@@ -302,8 +302,12 @@ in the Play Console.
 ## Google sign-in on Android
 
 "Sign in with Google" answers only apps signed with a key that Firebase knows, and Google Play signs your app with a key
-of its own. This reads that key's SHA-1 from Play and adds it to Firebase if it is missing. The key stays the same, so
-one run per app is enough; running it again changes nothing.
+of its own. This reads that key's SHA-1 from Play and adds it to Firebase if it is missing.
+
+Google also needs an **Android OAuth client** for the key, and has no stable API that makes one. Firebase may not make it
+for a key that comes in over its API, as here. So the run checks for it, and **fails with the steps to make it by hand** if it
+is missing. Do that once per app, then run it again to see that everything is there. The key stays the same, so that is
+all.
 
 ```yaml
 name: Play signing key
